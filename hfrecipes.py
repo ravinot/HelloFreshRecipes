@@ -1,17 +1,19 @@
 import os
+import sys
 import json
 import math
+import base64
+import time
+import shutil
 from multiprocessing import Pool
 
 import requests
 from fpdf import FPDF
 
-USERNAME = '***'
-PASSWORD = '***'
-
-LOGIN_LINK = 'https://www.hellofresh.com/gw/login'
-API_LINK = 'https://gw.hellofresh.com/api/recipes/search'
-IMAGE_URL = 'https://res.cloudinary.com/hellofresh/image/upload/f_{},q_auto,h_{}/v1/hellofresh_s3'
+TOKEN_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), '.hf_token')
+LOGIN_HINT = 'https://www.hellofresh.com.au/login'
+API_LINK = 'https://www.hellofresh.com.au/gw/api/recipes/search'
+IMAGE_BASE = 'https://img.hellofresh.com/f_jpg,fl_lossy,w_600/hellofresh_s3'
 COMMON_INGREDIENTS = ['Salt', 'Pepper', 'Sugar', 'Butter']  # don't include these in the ingredient list
 
 
@@ -31,16 +33,23 @@ def get_or_make_dir(base_path, dir_name):
     return directory
 
 
+def _worker_init(font_path):
+    """Called once per worker process to set the font path global."""
+    global _FONT_PATH
+    _FONT_PATH = font_path
+
+
 class HelloFreshRecipes:
 
     s = requests.Session()
     s.params.update({
-        'locale': 'en-US',
-        'country': 'us'
+        'locale': 'en-AU',
+        'country': 'AU'
     })
-    # pretend to be the latest Firefox
     s.headers.update({
-        'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:68.0) Gecko/20100101 Firefox/68.0'
+        'User-Agent': 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) '
+                      'AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36',
+        'Accept': 'application/json',
     })
 
     def __init__(self):
@@ -49,33 +58,106 @@ class HelloFreshRecipes:
         self.ACCESS_TOKEN = None  # obtain later
 
     def login(self):
-        print('Logging in...')
-        login_payload = {
-            'username': USERNAME,
-            'password': PASSWORD
-        }
-        resp = self.s.post(LOGIN_LINK, data=login_payload)
-        if resp.status_code != 200:
-            raise Exception(resp)
-        return resp.json()['access_token']
+        token = None
+
+        # 1. --token CLI argument
+        for i, arg in enumerate(sys.argv[1:], 1):
+            if arg == '--token' and i < len(sys.argv) - 1:
+                token = sys.argv[i + 1]
+                break
+            elif arg.startswith('--token='):
+                token = arg.split('=', 1)[1]
+                break
+
+        # 2. HF_TOKEN environment variable
+        if not token:
+            token = os.environ.get('HF_TOKEN', '').strip()
+
+        # 3. Cached token file
+        if not token and os.path.isfile(TOKEN_FILE):
+            with open(TOKEN_FILE) as f:
+                token = f.read().strip()
+            if token:
+                print('Using cached access token.')
+
+        # 4. Guide the user — no interactive prompt (avoids paste issues)
+        if not token:
+            print()
+            print('No token found. Get your access token from DevTools:')
+            print(f'  1. Open {LOGIN_HINT} in your real browser and log in.')
+            print('  2. Open DevTools (Cmd+Option+I) → Network tab.')
+            print('  3. Find any request with an Authorization request header.')
+            print('  4. Copy the value after "Bearer " (the eyJ... part).')
+            print()
+            print('Then run ONE of the following:')
+            print(f'  echo "eyJ..." > {TOKEN_FILE}   # save for all future runs')
+            print('  python3 hfrecipes.py --token "eyJ..."   # one-off')
+            print('  HF_TOKEN="eyJ..." python3 hfrecipes.py  # via env var')
+            print()
+            sys.exit(1)
+
+        # Strip "Bearer " prefix if copied from the header value
+        if token.lower().startswith('bearer '):
+            token = token[7:].strip()
+
+        with open(TOKEN_FILE, 'w') as f:
+            f.write(token)
+        return token
+
+    @staticmethod
+    def token_expires_in(token):
+        """Return seconds until token expiry (negative if already expired)."""
+        try:
+            payload = json.loads(base64.urlsafe_b64decode(token.split('.')[1] + '=='))
+            return payload['exp'] - int(time.time())
+        except Exception:
+            return None
 
     def collect_recipes(self):
 
         self.ACCESS_TOKEN = self.login()
+
+        secs = self.token_expires_in(self.ACCESS_TOKEN)
+        if secs is not None and secs < 60:
+            print(f'ERROR: Token expires in {secs}s — get a fresh token first.')
+            sys.exit(1)
+        if secs is not None:
+            print(f'Token valid for {secs // 60}m {secs % 60}s.')
 
         print('Collecting recipes...')
         all_recipes = []
         i = 0
 
         while True:
-            data_payload = {'offset': i * 250, 'limit': (i + 1) * 250}  # 250 max items per call
+            # Warn if token is about to expire
+            secs = self.token_expires_in(self.ACCESS_TOKEN)
+            if secs is not None and secs < 90:
+                print(f'WARNING: Token expires in {secs}s — saving partial results and stopping.')
+                break
+
+            data_payload = {'offset': i * 250, 'limit': 250}  # 250 max items per call
             data_header = {'Authorization': f'Bearer {self.ACCESS_TOKEN}'}
 
             resp = self.s.get(API_LINK, headers=data_header, params=data_payload)
+            # The API has a limit on the result window (usually 10,000).
+            # If we hit that, we need to use a different search strategy or filter.
+            # For now, we'll stop gracefully.
+            if resp.status_code == 500 and 'Result window is too large' in resp.text:
+                print(f'Reached API limit (Result window too large). Saving {len(all_recipes)} recipes.')
+                break
+            if resp.status_code == 401 or resp.status_code == 500:
+                secs = self.token_expires_in(self.ACCESS_TOKEN)
+                if secs is not None and secs <= 0:
+                    print(f'Token expired mid-collection. Saving {len(all_recipes)} recipes so far.')
+                    print('Get a fresh token and re-run to continue from where you left off.')
+                    break
+                raise Exception(f'API error {resp.status_code}: {resp.text[:200]}')
             if resp.status_code != 200:
-                raise Exception(resp)
+                raise Exception(f'API error {resp.status_code}: {resp.text[:200]}')
+
             recipes = resp.json()['items']
             all_recipes.extend(recipes)
+            print(f'  Fetched {len(all_recipes)} recipes...')
 
             if len(recipes) < 250:
                 # we have reached end of recipes
@@ -85,23 +167,25 @@ class HelloFreshRecipes:
 
         with open('recipes.json', 'w') as f:
             json.dump(all_recipes, f)
+        print(f'Saved {len(all_recipes)} recipes to recipes.json.')
 
-    def save_image(self, url, name, ext, height):
-
+    def save_image(self, full_url, name, ext):
+        """Download an image from full_url; returns local path or None on 404."""
         name = f'{name}.{ext}'
         path = os.path.join(self.TEMP_DIR, name)
         if os.path.isfile(path):
-            # file already exists
             return path
 
-        resp = self.s.get(IMAGE_URL.format(ext, height) + url, stream=True)
-        if resp.status_code != 200:
-            raise Exception(resp)
-        with open(path, 'wb') as f:
-            for chunk in resp:
-                f.write(chunk)
-
-        return path
+        try:
+            resp = self.s.get(full_url, stream=True, timeout=10)
+        except Exception:
+            return None  # network error — skip image
+        if resp.status_code == 200:
+            with open(path, 'wb') as f:
+                for chunk in resp:
+                    f.write(chunk)
+            return path
+        return None  # 404 etc. — skip image silently
 
     @staticmethod
     def get_ingredient_details(recipe, idx):
@@ -142,10 +226,32 @@ class HelloFreshRecipes:
             string = string.replace('\"', '\'').replace(u'*', '')
         return string
 
+    def setup_font(self):
+        """Copy a Unicode TTF font to tmp/ so fpdf can write its .pkl cache there."""
+        _FONT_SOURCES = [
+            r'C:\Windows\Fonts\segoeui.ttf',
+            '/Library/Fonts/Arial Unicode.ttf',
+            '/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf',
+        ]
+        dest = os.path.join(self.TEMP_DIR, 'body.ttf')
+        if not os.path.isfile(dest):
+            for src in _FONT_SOURCES:
+                if os.path.isfile(src):
+                    shutil.copyfile(src, dest)
+                    break
+        if os.path.isfile(dest):
+            # Pre-warm the pickle in the main process so workers can reuse it
+            _pdf = FPDF()
+            _pdf.add_font('body', '', dest, uni=True)
+            return dest
+        return None  # fall back to built-in Helvetica
+
     def process_all_recipes(self):
+        font_path = self.setup_font()
         with open('recipes.json', 'r') as f:
             recipes = json.load(f)
-        with Pool(os.cpu_count()) as pool:
+        # Use 2 workers — enough for speed without hammering the CDN
+        with Pool(2, initializer=_worker_init, initargs=(font_path,)) as pool:
             pool.map(self.process_recipe, recipes)
 
     def process_recipe(self, recipe):
@@ -168,8 +274,12 @@ class HelloFreshRecipes:
         print(f'Processing {recipe.name}...')
 
         pdf = FPDF(orientation='P', unit='mm', format='A4')
-        pdf.add_font('segoe', '', r'C:\Windows\Fonts\segoeui.ttf', uni=True)  # guaranteed in Win10
-        pdf.set_font('segoe')
+        _fp = globals().get('_FONT_PATH')
+        if _fp and os.path.isfile(_fp):
+            pdf.add_font('body', '', _fp, uni=True)
+            pdf.set_font('body')
+        else:
+            pdf.set_font('Helvetica')
         pdf.set_auto_page_break(False)
         pdf.add_page()
 
@@ -180,8 +290,11 @@ class HelloFreshRecipes:
         pdf = self.multi_cell(pdf, 7, 10, 30, 110, 4, self.prepare_str(recipe['description']))
 
         # Main illustrative image
-        img = self.save_image(recipe.imagePath, self.prepare_str(f'{recipe.slug}-main', True), 'jpg', 600)
-        pdf.image(img, x=125, y=10, w=72)
+        if recipe.imagePath:
+            url = IMAGE_BASE + recipe.imagePath
+            img = self.save_image(url, self.prepare_str(f'{recipe.slug}-main', True), 'jpg')
+            if img:
+                pdf.image(img, x=125, y=10, w=72)
 
         # Ingredients
         num_ingr = 0
@@ -189,9 +302,11 @@ class HelloFreshRecipes:
             if ingr['name'] in COMMON_INGREDIENTS:
                 continue
 
-            if ingr['imagePath']:
-                img = self.save_image(ingr['imagePath'], self.prepare_str(ingr['name'], True), 'png', 200)
-                pdf.image(img, x=10 + 46*(num_ingr % 4), y=62 + 13*math.floor(num_ingr/4), h=12)
+            if ingr.get('imagePath'):
+                url = IMAGE_BASE + ingr['imagePath']
+                img = self.save_image(url, self.prepare_str(ingr['name'], True), 'jpg')
+                if img:
+                    pdf.image(img, x=10 + 46*(num_ingr % 4), y=62 + 13*math.floor(num_ingr/4), h=12)
 
             ln_1, ln_2 = self.get_ingredient_details(recipe, idx)
             pdf = self.write(pdf, 9, 22 + 46*(num_ingr % 4), 66 + 13*math.floor(num_ingr/4), ln_1)
@@ -202,11 +317,13 @@ class HelloFreshRecipes:
         steps_y = 67 + 13*math.ceil(num_ingr/4)
 
         for idx, step in enumerate(recipe.steps):
-            if step['images'] and step['images'][0]['path']:
+            if step['images'] and step['images'][0].get('path'):
+                url = IMAGE_BASE + step['images'][0]['path']
                 img = self.save_image(
-                    step['images'][0]['path'], self.prepare_str(f'{recipe.slug}-step_{idx}', True), 'jpg', 400
+                    url, self.prepare_str(f'{recipe.slug}-step_{idx}', True), 'jpg'
                 )
-                pdf.image(img, x=10, y=steps_y + (idx*26), w=36)
+                if img:
+                    pdf.image(img, x=10, y=steps_y + (idx*26), w=36)
             pdf = self.multi_cell(pdf, 10, 50, steps_y + (idx*26), 145, 4, self.prepare_str(step['instructions']))
 
         pdf.output(path)
@@ -215,5 +332,5 @@ class HelloFreshRecipes:
 
 if __name__ == '__main__':
     api = HelloFreshRecipes()
-    api.save_items()
+    api.collect_recipes()
     api.process_all_recipes()

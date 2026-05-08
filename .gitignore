@@ -2,6 +2,7 @@ recipes/
 tmp/
 recipes.json
 .idea
+.hf_token
 
 ### Python template
 # Byte-compiled / optimized / DLL files

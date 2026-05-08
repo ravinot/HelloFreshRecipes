@@ -1,6 +1,6 @@
-certifi==2019.6.16
-chardet==3.0.4
+certifi
+chardet
 fpdf==1.7.2
-idna==2.8
-requests==2.22.0
-urllib3==1.25.3
+idna
+requests>=2.28.0
+urllib3>=1.26.0,<3
